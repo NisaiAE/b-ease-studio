@@ -34,16 +34,19 @@ def _header_callbacks(header_type):
 
 
 def draw_blenderease_button(self, context):
-    if not runtime.host_is_enabled(
-        getattr(context, "area", None),
-        getattr(context, "space_data", None),
-        context,
-    ):
+    area = getattr(context, "area", None)
+    space = getattr(context, "space_data", None)
+    if not runtime.host_is_enabled(area, space, context):
         return
-    self.layout.operator(
-        "blenderease2.open_editor",
-        text="B-Ease",
-        icon="IPO_BEZIER",
+    row = self.layout.row(align=True)
+    row.operator("blenderease2.open_editor", text="B-Ease", icon="IPO_BEZIER")
+    if runtime.floating_only(area, space):
+        return
+    row.operator(
+        "blenderease2.toggle_undocked",
+        text="",
+        icon="WINDOW",
+        depress=runtime.undock_mode(),
     )
 
 

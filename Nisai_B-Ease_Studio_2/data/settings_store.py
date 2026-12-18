@@ -358,7 +358,7 @@ def _validated_settings2(data):
             continue
         presets.append({"name": name, "curve": preset_curve})
 
-    return {
+    result = {
         "schema_version": SETTINGS2_SCHEMA_VERSION,
         "snap_enabled": data["snap_enabled"],
         "splitter_ratio": splitter_ratio,
@@ -368,6 +368,11 @@ def _validated_settings2(data):
         "current_curve": current_curve,
         "presets": presets,
     }
+
+    if (splitter_ratio[0] == DEFAULT_SPLITTER_RATIO[0]
+            and isinstance(data.get("floating_default_split"), bool)):
+        result["floating_default_split"] = data["floating_default_split"]
+    return result
 
 
 def default_settings2_state():
@@ -614,9 +619,12 @@ def _three_way_merge_settings2(base, local, disk):
 
     merged = copy.deepcopy(local if base is not None else disk)
     if base is not None:
-        for key in merged:
-            if key != "presets" and local[key] == base.get(key):
-                merged[key] = copy.deepcopy(disk[key])
+        for key in local.keys() | disk.keys():
+            if key != "presets" and local.get(key) == base.get(key):
+                if key in disk:
+                    merged[key] = copy.deepcopy(disk[key])
+                else:
+                    merged.pop(key, None)
     merged["presets"] = _three_way_merge_presets(
         None if base is None else base.get("presets", ()),
         local.get("presets", ()),
@@ -850,6 +858,7 @@ def save_settings2(data_dir, state_dict):
             "snap_enabled": state_dict["snap_enabled"],
             "splitter_ratio": state_dict["splitter_ratio"],
             "window_size": state_dict["window_size"],
+            "floating_default_split": state_dict.get("floating_default_split"),
             "list_item_size": state_dict["list_item_size"],
             "is_grid_mode": state_dict["is_grid_mode"],
             "current_curve": state_dict["current_curve"],

@@ -1,6 +1,6 @@
 # B-Ease Studio 2
 
-Documentation [English](README.md) / [Japanese](README.ja.md)
+Manual [日本語](<https://nisaiae.github.io/b-ease-studio/>) / [English](<https://nisaiae.github.io/b-ease-studio/en/>)
 
 B-Ease Studio 2 is a Blender add-on for editing F-Curves, copying easing curves, and saving them as presets.
 
@@ -12,7 +12,7 @@ In addition to standard curves between two points, it supports curves with multi
 
 ## Installation
 
-Download the installation ZIP (`b_ease_studio_2-x.x.x.zip`) from [GitHub Releases](<https://github.com/NisaiAE/b-ease-studio/releases>) or BOOTH.
+Download the installation ZIP (`b_ease_studio_2-x.x.x.zip`) from [GitHub Releases](<https://github.com/NisaiAE/b-ease-studio/releases>), or use the ZIP from BOOTH or Gumroad. In step 2, select the ZIP file without extracting it.
 
 1. Open "Edit > Preferences > Get Extensions".
 2. Click the "∨" button in the upper-right corner, select "Install from Disk", and choose the downloaded `b_ease_studio_2-x.x.x.zip` file.
@@ -20,13 +20,32 @@ Download the installation ZIP (`b_ease_studio_2-x.x.x.zip`) from [GitHub Release
 
 ## Getting Started
 
-- After starting Blender, open the Graph Editor, press N, and open the "B-Ease" tab in the sidebar on the right. You can also toggle it with the "B-Ease" button in the header.
-- Drag the sidebar border to change its width. You can also drag the divider between the curve editor and the preset list to adjust the widths of the left and right sections.
-- Under "Edit > Preferences > Add-ons > B-Ease Studio 2", use  
-  ・Show in Dope Sheet  
-  ・Show in Timeline  
-  to choose whether to show the add-on in the Dope Sheet and Timeline, respectively.  
-  By default, it is enabled in the Dope Sheet and disabled in the Timeline.
+Click the "B-Ease" button in the Graph Editor header to show or hide B-Ease. By default, it opens in the right sidebar. You can also press N to open the sidebar and select the "B-Ease" tab.
+
+### Switching Between the Sidebar and a Separate Window
+
+With B-Ease open in the sidebar, click the window icon to the right of the "B-Ease" button to switch to a separate window. To return to the sidebar, click the same icon again in the original editor's header.
+
+| Sidebar (icon off) | Separate window (icon on) |
+| --- | --- |
+| ![Window icon to the right of the B-Ease button (off)](docs/Files/header-off.png) | ![Window icon to the right of the B-Ease button (on)](docs/Files/header-on.png) |
+| ![B-Ease in the Graph Editor sidebar](docs/Files/graph-sidebar.png) | ![B-Ease in a separate window over the Graph Editor](docs/Files/graph-undocked.png) |
+
+- When B-Ease is hidden, clicking the window icon changes only the display mode. The next time you click "B-Ease", it opens in the selected mode.
+- Closing the separate window does not change the display mode. The next time you click "B-Ease", it opens in a separate window again.
+
+### Resizing B-Ease
+
+Drag the sidebar border to change its width, or drag the window border to resize the separate window. In either mode, drag the divider between the curve editor and the preset list to adjust their widths.
+
+### Showing B-Ease in the Dope Sheet and Timeline
+
+Under "Edit > Preferences > Add-ons > B-Ease Studio 2", you can choose whether to show B-Ease in the Dope Sheet and Timeline.
+
+- **Show in Dope Sheet**\
+  In the Dope Sheet, you can switch between the sidebar and a separate window, just as in the Graph Editor. This option is enabled by default.
+- **Show in Timeline**\
+  In Blender 4.x, enabling this option lets you switch between the sidebar and a separate window in the Timeline. In Blender 5.0 and later, the Timeline has no sidebar, so B-Ease opens only in a separate window. This option is disabled by default.
 
 ## Features
 
@@ -163,7 +182,7 @@ extensions/.user/[repository identifier]/b_ease_studio_2/settings2.json
 
 `[version]` and `[repository identifier]` vary depending on your setup.
 
-Settings are saved when you add, delete, rename, or reorder presets, change the divider position, or disable the add-on.
+Settings are saved when you add, delete, rename, or reorder presets, change the divider position, or disable the add-on. If you resize the separate window, B-Ease saves its size when you close it or switch back to the sidebar.
 
 ### Backups and Migration from Earlier Versions
 
@@ -173,7 +192,10 @@ Settings are saved when you add, delete, rename, or reorder presets, change the 
 
 ## Other Details
 
-- Copy and APPLY operate on **selected keys in the channels visible** in the Graph Editor, Dope Sheet, or Timeline where you use them. Filters and pinned data can change which channels are affected, so check before applying.
+- In either display mode, Copy and APPLY operate on the **selected keys in visible channels** of the editor where you opened B-Ease. Filters and pinned data can change which channels are affected, so check before applying.
+- Only one separate B-Ease window can be open at a time, even if you create additional Blender windows with "Window > New Window".
+  - While the separate window is open, clicking "B-Ease" in the original Blender window hides B-Ease, even if you click in another area of a split layout.
+  - Clicking "B-Ease" in a different Blender window closes the existing separate window and opens B-Ease in the editor where you clicked. Copy and APPLY then target that editor.
 - Selecting only keyframe handles does not make those keys eligible for Copy or APPLY. Select the keys themselves.
 - F-Curves in Actions assigned to objects or object data are supported. Driver F-Curves are not supported. Action slots in Blender 4.4 and later are also supported.
 - The UI colors automatically follow Blender's theme.
@@ -186,6 +208,13 @@ Settings are saved when you add, delete, rename, or reorder presets, change the 
 2. Uninstall B-Ease Studio 2 from "Get Extensions" under "Edit > Preferences".
 
 ## Version History
+
+**2026/12/19 ver2.1.0**
+
+- Use the window icon next to "B-Ease" in the header to switch between the sidebar and a separate window. B-Ease restores the window size and divider position the next time you open it.
+- In Blender 5.0 and later, you can open B-Ease in a separate window from the Timeline.
+- Fixed an issue where some preset thumbnails stayed blank after opening B-Ease or moving the divider.
+- Copy and APPLY now stop if the original editor has been closed.
 
 **2026/11/01 ver2.0.0**
 

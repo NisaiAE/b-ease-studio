@@ -723,7 +723,8 @@ def paste_fcurve_easing(curve, show_message=None, fcurve_provider=None):
         _show_message(show_message, "no_selected_keyframes")
         return 0
 
-    unique_targets = []
+    mutation_plans = []
+    frame_collision = False
     target_ids = set()
     for fcurve, selected_keys in fcurves_with_keys:
         if not getattr(getattr(fcurve, "id_data", None), "is_editable", True):
@@ -734,17 +735,7 @@ def paste_fcurve_easing(curve, show_message=None, fcurve_provider=None):
         if identity in target_ids:
             continue
         target_ids.add(identity)
-        unique_targets.append((fcurve, selected_keys))
-    fcurves_with_keys = unique_targets
 
-    operation_snapshots = []
-    for fcurve, _selected_keys in fcurves_with_keys:
-        operation_snapshots.append((fcurve, _snapshot_fcurve(fcurve)))
-
-    mutation_plans = []
-    frame_collision = False
-
-    for fcurve, selected_keys in fcurves_with_keys:
         selected_keys = list(selected_keys)
         if not selected_keys:
             continue
@@ -808,16 +799,23 @@ def paste_fcurve_easing(curve, show_message=None, fcurve_provider=None):
     if frame_collision:
         _show_message(show_message, "frame_collision")
 
+
+    for plan in mutation_plans:
+        plan["snapshot"] = _snapshot_fcurve(plan["curve"])
+
     applied_count = 0
+    started = 0
     try:
         for plan in mutation_plans:
+            started += 1
             _apply_curve_plan(plan)
             applied_count += plan["applied_count"]
     except Exception as apply_error:
         rollback_failures = []
-        for fcurve, snapshot in operation_snapshots:
+        for index in range(started):
+            plan = mutation_plans[index]
             try:
-                _restore_fcurve_snapshot(fcurve, snapshot)
+                _restore_fcurve_snapshot(plan["curve"], plan["snapshot"])
             except Exception as rollback_error:
 
                 rollback_failures.append(rollback_error)

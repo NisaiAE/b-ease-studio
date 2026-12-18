@@ -64,6 +64,7 @@ class PanelWindow:
         region_size=(0, 0),
     ):
         self.scale = float(scale)
+        self.is_floating = False
         self.palette = palette
         self.actions = dict(actions or {})
         self.dirty_callback = dirty_callback
@@ -644,7 +645,10 @@ class PanelWindow:
                 if candidate is record
             )
         self._delete_record = record
-        texture = self._texture_for_item(self._delete_index, record)
+
+        texture = thumbnails.get_thumbnail(
+            record.get("curve"), colors=self._thumbnail_colors, cached_only=True,
+        )
 
         def result(accepted):
             self.dialog = None
@@ -890,6 +894,9 @@ class PanelWindow:
         top_height = 22.0 * scale
         icon_button_width = 26.0 * scale
         top_y = body_y + body_height - right_margin - top_height
+        if self.is_floating:
+
+            top_y -= 7.0 * scale
         view_x = right_content_x + right_content_width - icon_button_width
         save_x = view_x - right_spacing - icon_button_width
         name_width = max(0.0, save_x - right_spacing - right_content_x)
@@ -1032,6 +1039,10 @@ class PanelWindow:
         thumbnails.begin_draw()
         try:
             self.sync_preset_model()
+            if self.dialog is not None and self.dialog.texture is None:
+                self.dialog.texture = self._texture_for_item(
+                    self._delete_index, self._delete_record,
+                )
             draw.scissor_push(*self.rect.tuple())
             try:
                 draw.rect(

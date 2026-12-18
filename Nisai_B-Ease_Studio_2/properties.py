@@ -166,6 +166,9 @@ class BEaseGlobals(metaclass=_BEaseGlobalsMeta):
     _legacy_bezier_points = DEFAULT_BEZIER_POINTS.copy()
     splitter_ratio = DEFAULT_SPLITTER_RATIO.copy()
     window_size = DEFAULT_WINDOW_SIZE.copy()
+
+
+    floating_default_split = None
     snap_enabled = DEFAULT_SNAP_ENABLED
     current_preset_name = ""
     _presets = []
@@ -181,7 +184,7 @@ class BEaseGlobals(metaclass=_BEaseGlobalsMeta):
 def _state_dict():
 
     BEaseGlobals.presets = BEaseGlobals.presets
-    return {
+    state = {
         "current_curve": BEaseGlobals.curve,
         "splitter_ratio": BEaseGlobals.splitter_ratio,
         "window_size": BEaseGlobals.window_size,
@@ -190,10 +193,14 @@ def _state_dict():
         "list_item_size": BEaseGlobals.list_item_size,
         "is_grid_mode": BEaseGlobals.is_grid_mode,
     }
+    if isinstance(BEaseGlobals.floating_default_split, bool):
+        state["floating_default_split"] = BEaseGlobals.floating_default_split
+    return state
 
 
 def _apply_loaded_state(state, *, force_presets=False):
 
+    BEaseGlobals.floating_default_split = state.get("floating_default_split")
     for key in (
         "splitter_ratio",
         "window_size",

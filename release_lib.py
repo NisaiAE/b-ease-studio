@@ -30,8 +30,9 @@ ADDON_FILES = frozenset({
     "data/paths.py", "data/settings_store.py",
     "fcurve/compat.py", "fcurve/easing.py",
     "ops/__init__.py", "ops/operators.py",
-    "ui/canvas.py", "ui/draw.py", "ui/events.py", "ui/icons.py",
+    "ui/canvas.py", "ui/draw.py", "ui/events.py", "ui/floating.py", "ui/icons.py",
     "ui/icons_data.py", "ui/runtime.py", "ui/theme.py", "ui/thumbnails.py",
+    "ui/native_window.py", "ui/native_macos.py", "ui/native_win32.py",
     "ui/widgets.py", "ui/window.py",
     "README.md", "LICENSE", "ASSET_LICENSES.md", "blender_manifest.toml",
 })

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import time
 import traceback
 
@@ -35,7 +36,7 @@ from ..properties import (
     consume_settings_load_notice,
     consume_settings_reset_notice,
 )
-from . import draw
+from . import draw, events, floating, thumbnails, widgets
 from .theme import build_palette, get_canvas_colors
 from .widgets import ContextMenu
 from .window import PanelWindow
@@ -44,6 +45,11 @@ from .window import PanelWindow
 _instances = {}
 _draw_handler = None
 _dopesheet_draw_handler = None
+_info_draw_handler = None
+_floating_session = None
+_undock_mode = False
+_hidden_panels = {}
+_pending_save_restore = None
 _message_timer_registered = False
 _prune_timer_registered = False
 _message_timer_error_count = 0
@@ -110,6 +116,18 @@ def host_is_enabled(area, space=None, context=None):
     if host == HOST_TIMELINE:
         return show_in_timeline
     return False
+
+
+def floating_only(area, space=None):
+
+    return (
+        bpy.app.version >= (5, 0, 0)
+        and host_from_area_space(area, space) == HOST_TIMELINE
+    )
+
+
+def sidebar_is_enabled(area, space=None, context=None):
+    return host_is_enabled(area, space, context) and not floating_only(area, space)
 
 
 def _button_name(button):
@@ -279,7 +297,6 @@ class SidebarInstance:
 
     def __init__(
         self,
-        area_ptr,
         area,
         region,
         panel,
@@ -287,11 +304,7 @@ class SidebarInstance:
         window=None,
         dirty_callback=None,
     ):
-        self.area_ptr = int(area_ptr)
-        self.area = area
-        self.region = region
-        self.region_ptr = region.as_pointer() if region is not None else None
-        self.host_window = window
+        self._bind_host(window, area, region)
         self.window = panel
         self.dirty_callback = dirty_callback
         self.hover_target = None
@@ -304,6 +317,8 @@ class SidebarInstance:
         self.message_deadline = None
         self.message_fading = False
         self.last_draw_error = None
+        self._thumbnail_redraw_pending = False
+        self._thumbnail_redraws = 0
         self.tab_visible = False
         self.host_clip_rect = (0.0, 0.0, 0.0, 0.0)
         self.last_draw_geometry = None
@@ -313,6 +328,10 @@ class SidebarInstance:
         )
         self.window.reverse_button.on_click = self._reverse_curve
         self.window.list_view.on_item_clicked = self._on_preset_clicked
+
+    @property
+    def is_floating(self):
+        return self.window.is_floating
 
     @property
     def menu(self):
@@ -331,16 +350,45 @@ class SidebarInstance:
         callbacks = dict(actions or {})
         self.window.set_callbacks(callbacks, dirty_callback)
 
+    def _bind_host(self, window, area, region):
+
+        self.host_window_ptr = window.as_pointer() if window is not None else None
+        self.area_ptr = area.as_pointer()
+        self.region_ptr = region.as_pointer() if region is not None else None
+
+    def _detach_host(self):
+        self.host_window_ptr = None
+        self.tab_visible = False
+
+        self.window.actions.clear()
+        self.window.dirty_callback = self.dirty_callback = None
+
+    def _live_host(self):
+        if self.host_window_ptr is None:
+            return None
+        return _live_areas(self.host_window_ptr).get(self.area_ptr)
+
     def _refresh_region(self, context=None, *, detect_scale=False):
-        area = getattr(context, "area", None) if context is not None else None
-        if area is not None and area.as_pointer() == self.area_ptr:
-            self.area = area
-            region = _ui_region(area, getattr(context, "region", None))
-            if region is not None:
-                self.region = region
-                self.region_ptr = region.as_pointer()
-        if self.region is not None:
-            self.window.set_region_size(self.region.width, self.region.height)
+        window = getattr(context, "window", None)
+        area = getattr(context, "area", None)
+        region = getattr(context, "region", None)
+        if (
+            window is None or window.as_pointer() != self.host_window_ptr
+            or area is None or area.as_pointer() != self.area_ptr
+        ):
+            host = self._live_host()
+            if host is None:
+                return False
+            window, area = host
+            region = next(
+                (r for r in area.regions if r.as_pointer() == self.region_ptr), None
+            )
+        if not self.is_floating:
+            region = _ui_region(area, region)
+        if region is None:
+            return False
+        self.region_ptr = region.as_pointer()
+        self.window.set_region_size(region.width, region.height)
         self.window.sync_preset_model()
         if detect_scale:
             preferences = (
@@ -354,22 +402,21 @@ class SidebarInstance:
             if system is not None:
                 scale = float(system.ui_scale)
                 self.window.set_scale(scale)
-        self._sync_host_geometry()
+        return self._sync_host_geometry(window, area, region)
 
-    def _sync_host_geometry(self):
-        region = self.region
-        if region is None:
-            return False
+    def _sync_host_geometry(self, window, area, region):
         scale = self.window.scale
-        clip_x, clip_y, clip_w, clip_h = _content_rect(
-            self.area,
-            region,
-            scale,
-        )
-        self.host_clip_rect = (clip_x, clip_y, clip_w, clip_h)
-        geometry = (clip_x, clip_y, clip_w, clip_h)
+        if self.is_floating:
+            geometry = (0.0, 0.0, float(region.width), float(region.height))
+        else:
+            geometry = _content_rect(area, region, scale)
+        self.host_clip_rect = geometry
         changed = self.window.rect.tuple() != geometry
-        if changed:
+        if changed or self.last_draw_geometry is None:
+            if self.is_floating:
+                _floating_session.sample_size(window, drawing=True)
+                if not self.window.splitter.dragging:
+                    self.window.splitter.ratio = _floating_session.split
             self.window.set_geometry(*geometry)
         if (
             self.text_focus is not None
@@ -391,8 +438,11 @@ class SidebarInstance:
 
     def tag_redraw(self):
         try:
-            self.area.tag_redraw()
-        except (ReferenceError, AttributeError):
+            host = self._live_host()
+            if host is not None:
+                _, area = host
+                area.tag_redraw()
+        except (ReferenceError, AttributeError, RuntimeError):
             pass
 
     def _on_canvas_points_changed(self):
@@ -537,20 +587,21 @@ class SidebarInstance:
     def draw(self, context):
         area = getattr(context, "area", None)
         region = getattr(context, "region", None)
-        if area is not None and not host_is_enabled(
-            area,
-            getattr(context, "space_data", None),
-            context,
+        if self.is_floating:
+            if not is_floating_context(context):
+                return False
+        elif (
+            is_undocked() or region is None or region.type != "UI"
+            or (area is not None and not sidebar_is_enabled(
+                area, getattr(context, "space_data", None), context
+            ))
         ):
             return False
         if area is not None and area.as_pointer() != self.area_ptr:
             return False
-        if region is None or region.type != "UI":
-            return False
         if area is None and region.as_pointer() != self.region_ptr:
             return False
-        self._refresh_region(context, detect_scale=True)
-        if not self.tab_visible or not self._sync_host_geometry():
+        if not self.tab_visible or not self._refresh_region(context, detect_scale=True):
             return False
         new_palette = build_palette()
         new_canvas_colors = get_canvas_colors()
@@ -560,27 +611,28 @@ class SidebarInstance:
         ):
             self.window.apply_palette(new_palette, new_canvas_colors)
         self.window.canvas.set_message(self.message, self.message_opacity)
-        edge_x, edge_y, edge_w, edge_h = _host_edge_rect(
-            self.region,
-            self.window.scale,
-            self.area,
-        )
-        if edge_w > 0.0 and edge_h > 0.0:
-
-            draw.rect(
-                edge_x,
-                edge_y,
-                edge_w,
-                edge_h,
-                self.window.palette["host_edge"],
-            )
+        if not self.is_floating:
+            edge = _host_edge_rect(region, self.window.scale, area)
+            if edge[2] > 0.0 and edge[3] > 0.0:
+                draw.rect(*edge, self.window.palette["host_edge"])
         draw.scissor_push(*self.host_clip_rect)
         try:
             thumbnails_deferred = self.window.draw()
         finally:
             draw.scissor_pop()
-        if thumbnails_deferred:
-            self.tag_redraw()
+
+
+        max_redraws = thumbnails._cache_limit // thumbnails.MAX_GENERATIONS_PER_DRAW
+        self._thumbnail_redraw_pending = (
+
+            (thumbnails_deferred or thumbnails.generated_this_draw)
+            and self._thumbnail_redraws < max_redraws
+        )
+        if self._thumbnail_redraw_pending:
+            if not bpy.app.timers.is_registered(_thumbnail_redraw_timer):
+                bpy.app.timers.register(_thumbnail_redraw_timer, first_interval=0.0)
+        else:
+            self._thumbnail_redraws = 0
         return True
 
     def _blur_text(self, except_field=None):
@@ -961,6 +1013,11 @@ class SidebarInstance:
             target.mouse_release()
             if kind == "splitter":
                 self.window._update_global_splitter()
+                BEaseGlobals.floating_default_split = False
+                if self.is_floating:
+                    child = _floating_session.child.resolve()
+                    if child is not None:
+                        _floating_session.release_splitter(child["window"])
                 self.window._dirty("splitter_released")
         elif kind == "list_scrollbar":
             target.scrollbar_mouse_release()
@@ -1192,6 +1249,49 @@ class SidebarInstance:
         return max(0.0, self.message_deadline - now)
 
 
+def _thumbnail_redraw_timer():
+
+    for instance in tuple(_instances.values()):
+        if not instance._thumbnail_redraw_pending:
+            continue
+        instance._thumbnail_redraw_pending = False
+        if not instance.tab_visible:
+            continue
+        try:
+            if instance.is_floating:
+                session = _floating_session
+                if session is None or session.dock_requested or not any(
+                    window.as_pointer() == session.source.window_ptr
+                    for window in bpy.context.window_manager.windows
+                ):
+                    continue
+                target = session.child.resolve()
+                if target is None:
+                    continue
+                region = target["region"]
+            else:
+                host = instance._live_host()
+                if host is None or is_undocked():
+                    continue
+                _, area = host
+                if not sidebar_is_enabled(area):
+                    continue
+                region = _ui_region(area)
+                if not _region_is_open(area, region):
+                    continue
+            if region.as_pointer() == instance.region_ptr:
+                region.tag_redraw()
+                instance._thumbnail_redraws += 1
+        except (ReferenceError, AttributeError, RuntimeError):
+            continue
+    return None
+
+
+def _stop_thumbnail_timer():
+    if bpy.app.timers.is_registered(_thumbnail_redraw_timer):
+        bpy.app.timers.unregister(_thumbnail_redraw_timer)
+
+
 def _timer_is_registered():
     try:
         return bpy.app.timers.is_registered(_message_timer_callback)
@@ -1257,10 +1357,12 @@ def _stop_message_timer_if_idle(force=False):
         _message_timer_registered = False
 
 
-def _live_areas():
+def _live_areas(window_ptr=None):
     live = {}
     window_manager = getattr(bpy.context, "window_manager", None)
     for host_window in tuple(getattr(window_manager, "windows", ()) or ()):
+        if window_ptr is not None and host_window.as_pointer() != window_ptr:
+            continue
         screen = getattr(host_window, "screen", None)
         for area in tuple(getattr(screen, "areas", ()) or ()):
             try:
@@ -1297,16 +1399,27 @@ def on_sidebar_preferences_changed():
 
 def prune_invalid_instances():
 
-    live = _live_areas()
     removed = []
+    session = _floating_session
+    if session is not None:
+        target = session.child.resolve()
+        if target is None:
+
+            _hide_floating()
+            removed.append(session.child.area_ptr)
+        else:
+            session.sample_size(target["window"])
+    live = _live_areas()
     for area_ptr, instance in tuple(_instances.items()):
+        if instance.is_floating:
+            continue
         entry = live.get(area_ptr)
-        if entry is None:
+        if entry is None or entry[0].as_pointer() != instance.host_window_ptr:
             if close_sidebar(None, area_ptr):
                 removed.append(area_ptr)
             continue
         host_window, area = entry
-        if not host_is_enabled(area, _active_space(area)):
+        if not sidebar_is_enabled(area):
             if close_sidebar(None, area_ptr):
                 removed.append(area_ptr)
             continue
@@ -1315,16 +1428,23 @@ def prune_invalid_instances():
             if close_sidebar(None, area_ptr):
                 removed.append(area_ptr)
             continue
-        instance.host_window = host_window
-        instance.area = area
-        instance.region = region
-        instance.region_ptr = region.as_pointer()
+        instance._bind_host(host_window, area, region)
     return removed
 
 
 def _prune_timer_callback():
     global _prune_timer_error_count, _prune_timer_registered
     try:
+        session = _floating_session
+
+
+        if session is not None and not any(
+            window.as_pointer() == session.source.window_ptr
+            for window in bpy.context.window_manager.windows
+        ):
+            dock(restore=False)
+        elif session is not None and not session.dock_requested:
+            floating.native_window.restore_sibling_order(session.attachment)
         prune_invalid_instances()
         _prune_timer_error_count = 0
         if not _instances:
@@ -1370,6 +1490,86 @@ def _load_pre_close_sidebars(_unused):
     close_all(None)
 
 
+@persistent
+def _save_pre_dock(_filepath):
+
+    global _pending_save_restore
+    session = _floating_session
+    if session is None:
+        return
+    try:
+        if session.child.resolve() is None:
+            _hide_floating()
+            return
+        if session.dock_requested and dock():
+            return
+
+        _pending_save_restore = _hide_floating()
+    except Exception:
+
+        traceback.print_exc()
+
+
+@persistent
+def _save_post_restore(_filepath):
+
+    global _pending_save_restore
+    if _pending_save_restore is None or bpy.app.timers.is_registered(_restore_after_save):
+        return
+    try:
+        bpy.app.timers.register(_restore_after_save, first_interval=0.05)
+    except Exception:
+        _pending_save_restore = None
+        traceback.print_exc()
+
+
+def _cancel_save_restore():
+    global _pending_save_restore
+    if _pending_save_restore is None:
+        return
+    _pending_save_restore = None
+    if bpy.app.timers.is_registered(_restore_after_save):
+        bpy.app.timers.unregister(_restore_after_save)
+
+
+def _restore_after_save():
+    global _pending_save_restore
+    pending, _pending_save_restore = _pending_save_restore, None
+    if pending is None or is_undocked():
+        return
+    source = pending.source
+    if pending is not _hidden_panels.get(source) or source.area_ptr in _instances:
+        return
+
+    if any(
+        item.active_drag or item.text_focus or item.menu or item.dialog
+        for item in _instances.values()
+    ):
+        return
+    try:
+        target = source.resolve()
+        if (
+            target is not None and host_is_enabled(target["area"])
+            and (undock_mode() or floating_only(target["area"]))
+        ):
+            with bpy.context.temp_override(**target):
+                _open_floating(bpy.context)
+    except floating.InfoLogInUse:
+
+        return
+    except Exception:
+        traceback.print_exc()
+
+
+def _file_handlers():
+    yield "load_pre", _load_pre_close_sidebars
+    if not bpy.app.background:
+        yield "save_pre", _save_pre_dock
+        yield "save_post", _save_post_restore
+        if hasattr(bpy.app.handlers, "save_post_fail"):
+            yield "save_post_fail", _save_post_restore
+
+
 class BEASE2_PT_sidebar(Panel):
     bl_idname = "BEASE2_PT_sidebar"
     bl_label = "B-Ease Studio"
@@ -1380,7 +1580,7 @@ class BEASE2_PT_sidebar(Panel):
 
     @classmethod
     def poll(cls, context):
-        return host_from_area_space(
+        return not is_undocked() and host_from_area_space(
             getattr(context, "area", None),
             getattr(context, "space_data", None),
         ) == HOST_GRAPH
@@ -1399,7 +1599,7 @@ class BEASE2_PT_dopesheet_sidebar(Panel):
 
     @classmethod
     def poll(cls, context):
-        return host_is_enabled(
+        return not is_undocked() and sidebar_is_enabled(
             getattr(context, "area", None),
             getattr(context, "space_data", None),
             context,
@@ -1432,19 +1632,36 @@ def register_handlers():
         bpy.utils.register_class(cls)
         _registered_panels.append(cls)
     _ensure_handler()
-    if _load_pre_close_sidebars not in bpy.app.handlers.load_pre:
-        bpy.app.handlers.load_pre.append(_load_pre_close_sidebars)
+    for name, callback in _file_handlers():
+        handlers = getattr(bpy.app.handlers, name)
+        if callback not in handlers:
+            handlers.append(callback)
 
 
 def unregister_handlers():
-    global _message_timer_registered, _prune_timer_registered
+    global _message_timer_registered, _prune_timer_registered, _undock_mode
+    _undock_mode = False
     failures = []
+    for name, callback in _file_handlers():
+        handlers = getattr(bpy.app.handlers, name)
+        try:
+            if callback in handlers:
+                handlers.remove(callback)
+        except Exception as error:
+            if callback in handlers:
+                failures.append((f"{name} handler", error))
     try:
-        if _load_pre_close_sidebars in bpy.app.handlers.load_pre:
-            bpy.app.handlers.load_pre.remove(_load_pre_close_sidebars)
+        _cancel_save_restore()
     except Exception as error:
-        if _load_pre_close_sidebars in bpy.app.handlers.load_pre:
-            failures.append(("load_pre handler", error))
+        failures.append(("save restore timer", error))
+    try:
+        _stop_thumbnail_timer()
+    except Exception as error:
+        failures.append(("thumbnail timer", error))
+    try:
+        _unregister_floating_handlers()
+    except Exception as error:
+        failures.append(("floating window handlers", error))
     try:
         _remove_handler()
     except Exception as error:
@@ -1502,11 +1719,13 @@ def _default_callbacks(context):
 
 def panel_draw(context, layout):
 
+    if is_undocked():
+        return
     area = getattr(context, "area", None)
     region = getattr(context, "region", None)
     if (
         area is None
-        or not host_is_enabled(
+        or not sidebar_is_enabled(
             area,
             getattr(context, "space_data", None),
             context,
@@ -1562,12 +1781,13 @@ def _ui_scale(context=None):
 
 
 def _draw_callback():
-    global _visible_draw_count
+    if is_undocked():
+        return
     area = getattr(bpy.context, "area", None)
     region = getattr(bpy.context, "region", None)
     if (
         area is None
-        or not host_is_enabled(
+        or not sidebar_is_enabled(
             area,
             getattr(bpy.context, "space_data", None),
             bpy.context,
@@ -1593,13 +1813,345 @@ def _draw_callback():
         instance.tab_visible = tab_visible
     if not tab_visible or serial == previous:
         return
+    _draw_instance(instance)
+
+
+def _draw_instance(instance):
+    global _visible_draw_count
     try:
-        if instance.draw(bpy.context):
-            _visible_draw_count += 1
+        with draw.draw_scope():
+            if instance.draw(bpy.context):
+                _visible_draw_count += 1
     except Exception:
         instance.last_draw_error = traceback.format_exc()
         print("B-Ease Studio: sidebar draw failed", flush=True)
         print(instance.last_draw_error, flush=True)
+    finally:
+        widgets.free_resources()
+
+
+def undock_mode():
+
+    return _undock_mode
+
+
+def is_undocked():
+    return _floating_session is not None
+
+
+def is_current_session(session):
+    return _floating_session is session
+
+
+def is_floating_context(context):
+    session = _floating_session
+    return session is not None and session.child.matches(
+        context.window, context.area, context.region
+    )
+
+
+def _draw_floating():
+    if not is_floating_context(bpy.context):
+        return
+    instance = _instances.get(_floating_session.child.area_ptr)
+    if instance is not None and instance.is_floating:
+        instance.tab_visible = True
+        _draw_instance(instance)
+
+
+def _unregister_floating_handlers():
+    global _info_draw_handler
+    try:
+        events.unregister_info()
+    finally:
+        if _info_draw_handler is not None:
+            bpy.types.SpaceInfo.draw_handler_remove(_info_draw_handler, "WINDOW")
+            _info_draw_handler = None
+
+
+def _move_instance(instance, target, *, detached):
+
+    if _instances.get(instance.area_ptr) is instance:
+        old_key = (instance.area_ptr, instance.region_ptr)
+        _panel_serials.pop(old_key, None)
+        _consumed_panel_serials.pop(old_key, None)
+        _instances.pop(instance.area_ptr)
+    region = target["region"] if detached else _ui_region(target["area"])
+    instance._bind_host(target["window"], target["area"], region)
+    instance.window.is_floating = detached
+
+    instance.last_draw_geometry = None
+    instance.tab_visible = False
+    _instances[instance.area_ptr] = instance
+    instance.tag_redraw()
+
+
+def _visible_sidebar(context):
+
+
+    area = context.area
+    instance = _instances.get(area.as_pointer())
+    region = _ui_region(area)
+    if (
+        instance is not None and not instance.is_floating and instance.tab_visible
+        and _region_is_open(area, region) and region.as_pointer() == instance.region_ptr
+        and instance.host_window_ptr == context.window.as_pointer()
+    ):
+        return instance
+    return None
+
+
+def _reap_closed_floating():
+
+    if _floating_session is not None and _floating_session.child.resolve() is None:
+        _hide_floating()
+
+
+def toggle_undocked(context):
+
+    global _undock_mode
+    if not sidebar_is_enabled(context.area, context.space_data, context):
+        return False
+    _reap_closed_floating()
+    if is_undocked():
+        return request_dock()
+    sidebar = _visible_sidebar(context)
+    if sidebar is not None:
+        return _open_floating(context, sidebar)
+    _cancel_save_restore()
+    _undock_mode = not _undock_mode
+    for _, area in _live_areas().values():
+        if host_is_enabled(area):
+            for region in area.regions:
+                if region.type == "HEADER":
+                    region.tag_redraw()
+    return True
+
+
+def undock(context):
+
+    if not sidebar_is_enabled(context.area, context.space_data, context):
+        return False
+    instance = _visible_sidebar(context)
+    return instance is not None and _open_floating(context, instance)
+
+
+def _open_floating(context, sidebar=None):
+
+    global _floating_session, _info_draw_handler, _undock_mode
+    if (
+        is_undocked() or bpy.app.background
+        or not host_is_enabled(context.area, context.space_data, context)
+        or context.area.spaces.active != context.space_data
+    ):
+        return False
+    separate_only = floating_only(context.area, context.space_data)
+    if separate_only and sidebar is not None:
+        return False
+    _cancel_save_restore()
+    session = floating.Session.open(context)
+    try:
+        target = session.child.resolve()
+        source = session.source.resolve()
+        if target is None or source is None:
+            raise RuntimeError("The window changed while opening B-Ease")
+        events.register_info()
+        _info_draw_handler = bpy.types.SpaceInfo.draw_handler_add(
+            _draw_floating, (), "WINDOW", "POST_PIXEL"
+        )
+        from ..ops.operators import _floating_actions, _runtime_dirty_callback
+
+        instance = sidebar
+        if instance is None and not separate_only:
+            instance = _instances.get(session.source.area_ptr)
+        with bpy.context.temp_override(**target):
+            dirty = _runtime_dirty_callback(bpy.context)
+            if instance is None:
+                instance = _hidden_instance(session.source) or _new_instance(
+                    bpy.context, target["region"]
+                )
+        for item in tuple(_instances.values()):
+            item.cancel_active_drag(restore_handle=True)
+            item.blur_text()
+            item.popup_key("ESC")
+            item.tab_visible = False
+        session.sidebar_ratio = (
+            instance.window.splitter.ratio if sidebar is not None
+            else BEaseGlobals.splitter_ratio[0]
+        )
+        _floating_session = session
+        _move_instance(instance, target, detached=True)
+        instance.set_callbacks(_floating_actions(session), dirty)
+        if sidebar is not None:
+            with bpy.context.temp_override(**source):
+                source["area"].spaces.active.show_region_ui = False
+        _ensure_prune_timer()
+        _show_pending_settings_reset(instance)
+        _hidden_panels.pop(session.source, None)
+        if not separate_only:
+            _undock_mode = True
+        tag_redraw_all_areas()
+        return True
+    except Exception:
+        if _floating_session is session:
+            if sidebar is not None:
+                dock()
+            else:
+
+                _hide_floating()
+        else:
+            try:
+                _unregister_floating_handlers()
+            finally:
+                session.close()
+        raise
+
+
+def _dock_source(session):
+    source = session.source.resolve()
+    if (
+        source is None or not sidebar_is_enabled(source["area"])
+        or _ui_region(source["area"]) is None
+    ):
+        return None
+    return source
+
+
+def _can_request_dock(session):
+
+
+    if _dock_source(session) is not None:
+        return True
+    session.dock_requested = False
+    source = session.source.resolve()
+    message = (
+        "Timeline requires a separate window"
+        if source is not None and floating_only(source["area"])
+        else "Original editor unavailable"
+    )
+    show_message(session.child.area_ptr, message)
+    return False
+
+
+def request_dock():
+
+    session = _floating_session
+    if session is None or not _can_request_dock(session):
+        return False
+    _cancel_save_restore()
+    if not bpy.app.timers.is_registered(_dock_timer):
+        bpy.app.timers.register(_dock_timer, first_interval=0.0)
+    session.dock_requested = True
+    return True
+
+
+def _dock_timer():
+    _reap_closed_floating()
+    session = _floating_session
+
+    if session is not None and session.dock_requested:
+        dock()
+
+
+@dataclass(frozen=True)
+class _HiddenPanel:
+    source: floating.Location
+    instance: SidebarInstance
+    curve_version: int
+
+
+def _hide_floating():
+
+    session = _floating_session
+    instance = _instances.get(session.child.area_ptr)
+    hidden = None
+    try:
+        dock(restore=False)
+    finally:
+
+        if instance is not None and _floating_session is None:
+            live = _live_areas()
+            for source in tuple(_hidden_panels):
+                if source.area_ptr not in live:
+                    del _hidden_panels[source]
+            hidden = _HiddenPanel(session.source, instance, BEaseGlobals.curve_version)
+            _hidden_panels[session.source] = hidden
+    return hidden
+
+
+def _hidden_instance(source):
+
+    hidden = _hidden_panels.get(source)
+    if hidden is None:
+        return None
+    instance = hidden.instance
+    if hidden.curve_version != BEaseGlobals.curve_version:
+        instance.window.canvas.clear_selection()
+        instance.window.update_curve_texts()
+    instance.window.snap_button.checked = bool(BEaseGlobals.snap_enabled)
+    return instance
+
+
+def _resume_hidden_panel(context):
+    if not _hidden_panels or floating_only(context.area):
+        return None
+    area_ptr = _area_pointer(context)
+    for source in _hidden_panels:
+        if source.area_ptr == area_ptr:
+            target = source.resolve()
+            if target is not None and target["window"] == context.window:
+                break
+    else:
+        return None
+    instance = _hidden_instance(source)
+    if _pending_save_restore is _hidden_panels[source]:
+        _cancel_save_restore()
+    _move_instance(instance, target, detached=False)
+    instance.set_callbacks(*_default_callbacks(context))
+    _ensure_prune_timer()
+    del _hidden_panels[source]
+    return instance
+
+
+def dock(*, restore=True):
+    global _floating_session, _undock_mode
+    session = _floating_session
+    if session is None or (restore and not _can_request_dock(session)):
+        return False
+    _cancel_save_restore()
+    instance = _instances.get(session.child.area_ptr)
+    if instance is not None:
+
+        instance._detach_host()
+        instance.cancel_active_drag(restore_handle=True)
+        instance.blur_text()
+        instance.popup_key("ESC")
+    _floating_session = None
+    try:
+        session.save_resize()
+    except Exception:
+
+        traceback.print_exc()
+    try:
+        try:
+            _unregister_floating_handlers()
+        finally:
+            session.close()
+    finally:
+        try:
+            source = _dock_source(session) if restore else None
+            if instance is not None and session.sidebar_ratio is not None:
+                instance.window.splitter.ratio = session.sidebar_ratio
+            if instance is not None and source is not None:
+                with bpy.context.temp_override(**source):
+                    actions, dirty = _default_callbacks(bpy.context)
+                    _move_instance(instance, source, detached=False)
+                    open_sidebar(bpy.context, actions, dirty)
+                    _undock_mode = False
+        finally:
+            close_sidebar(None, session.child.area_ptr)
+            tag_redraw_all_areas()
+    return True
 
 
 def _ensure_handler():
@@ -1662,14 +2214,14 @@ def ensure_sidebar(
     area = getattr(context, "area", None)
     if area is None:
         raise ValueError("ensure_sidebar requires context.area")
-    if not host_is_enabled(
+    if not sidebar_is_enabled(
         area,
         getattr(context, "space_data", None),
         context,
     ):
         raise ValueError("B-Ease Studio sidebar host is unavailable or disabled")
     area_ptr = area.as_pointer()
-    existing = _instances.get(area_ptr)
+    existing = _instances.get(area_ptr) or _resume_hidden_panel(context)
     if existing is not None:
         if actions is not None or dirty_callback is not None:
             existing.set_callbacks(actions, dirty_callback)
@@ -1679,32 +2231,7 @@ def ensure_sidebar(
     region = _ui_region(area, getattr(context, "region", None))
     if region is None:
         raise ValueError("B-Ease Studio host UI region not found")
-    scale = _ui_scale(context)
-    clip_x, clip_y, clip_w, clip_h = _content_rect(
-        area,
-        region,
-        scale,
-    )
-    panel = PanelWindow(
-        clip_x,
-        clip_y,
-        clip_w,
-        clip_h,
-        palette=build_palette(),
-        scale=scale,
-        actions=actions,
-        dirty_callback=dirty_callback,
-        region_size=(region.width, region.height),
-    )
-    panel.layout()
-    instance = SidebarInstance(
-        area_ptr,
-        area,
-        region,
-        panel,
-        window=getattr(context, "window", None),
-        dirty_callback=dirty_callback,
-    )
+    instance = _new_instance(context, region, actions, dirty_callback)
     _instances[area_ptr] = instance
     _ensure_prune_timer()
     _show_pending_settings_reset(instance)
@@ -1712,12 +2239,41 @@ def ensure_sidebar(
     return instance
 
 
+def _new_instance(context, region, actions=None, dirty_callback=None):
+
+    area = context.area
+    scale = _ui_scale(context)
+    geometry = (
+        (0, 0, region.width, region.height)
+        if region.type == "WINDOW" else _content_rect(area, region, scale)
+    )
+    panel = PanelWindow(
+        *geometry,
+        palette=build_palette(),
+        scale=scale,
+        actions=actions,
+        dirty_callback=dirty_callback,
+        region_size=(region.width, region.height),
+    )
+    panel.layout()
+    return SidebarInstance(
+        area,
+        region,
+        panel,
+        window=getattr(context, "window", None),
+        dirty_callback=dirty_callback,
+    )
+
+
 def close_sidebar(context, area_ptr):
 
     area_ptr = int(area_ptr)
-    instance = _instances.get(area_ptr)
+    instance = _instances.pop(area_ptr, None)
     if instance is None:
         return False
+
+    instance.tag_redraw()
+    instance._detach_host()
     instance.cancel_active_drag(restore_handle=True)
     instance._blur_text()
     instance.window.context_menu = None
@@ -1728,8 +2284,6 @@ def close_sidebar(context, area_ptr):
     instance.window._delete_index = None
     instance.window._delete_record = None
     instance.window._pending_rename_record = None
-    _instances.pop(area_ptr, None)
-    instance.tag_redraw()
     instance.message = ""
     instance.message_started_at = None
     instance.message_deadline = None
@@ -1753,7 +2307,7 @@ def active_category(region):
 def open_sidebar(context, actions=None, dirty_callback=None):
 
     area = getattr(context, "area", None)
-    if area is None or not host_is_enabled(
+    if area is None or not sidebar_is_enabled(
         area,
         getattr(context, "space_data", None),
         context,
@@ -1779,26 +2333,36 @@ def open_sidebar(context, actions=None, dirty_callback=None):
 def toggle_sidebar(context, actions=None, dirty_callback=None):
 
     area = getattr(context, "area", None)
-    if area is None or not host_is_enabled(
-        area,
-        getattr(context, "space_data", None),
-        context,
-    ):
-        raise ValueError("B-Ease Studio sidebar host is unavailable or disabled")
-    region = _ui_region(area)
-    if region is None:
-        raise ValueError("B-Ease Studio host UI region not found")
+    space = getattr(context, "space_data", None)
+    if area is None or not host_is_enabled(area, space, context):
+        raise ValueError("B-Ease Studio host is unavailable or disabled")
+    _reap_closed_floating()
+    if is_undocked():
+        if context.window.as_pointer() == _floating_session.source.window_ptr:
+            _hide_floating()
+            return None
 
-    instance = _instances.get(area.as_pointer())
-    if (
-        getattr(area.spaces.active, "show_region_ui", False)
-        and instance is not None
-        and instance.tab_visible
-    ):
+
+        destination = floating.Location.capture(context.window, area)
+        _hide_floating()
+        target = destination.resolve()
+        if target is None:
+            raise RuntimeError("The window changed while opening B-Ease")
+        with bpy.context.temp_override(**target):
+            if undock_mode() or floating_only(target["area"]):
+                return _open_floating(bpy.context)
+            return open_sidebar(bpy.context, actions, dirty_callback)
+    if _pending_save_restore is not None:
+        _cancel_save_restore()
+        return None
+    if floating_only(area, space):
+        return _open_floating(context)
+    if _visible_sidebar(context) is not None:
         area.spaces.active.show_region_ui = False
         close_sidebar(context, area.as_pointer())
-        area.tag_redraw()
         return None
+    if undock_mode():
+        return _open_floating(context)
     return open_sidebar(
         context,
         actions=actions,
@@ -1977,9 +2541,9 @@ def set_text_value(area_ptr, field_id, value):
 
 
 def draw_handler_count():
-    return int(_draw_handler is not None) + int(
-        _dopesheet_draw_handler is not None
-    )
+    return sum(handler is not None for handler in (
+        _draw_handler, _dopesheet_draw_handler, _info_draw_handler,
+    ))
 
 
 def message_timer_count():
@@ -1992,7 +2556,22 @@ def visible_draw_count():
 
 def close_all(context=None):
 
+    _hidden_panels.clear()
     failures = []
+    try:
+        _cancel_save_restore()
+    except Exception as error:
+        failures.append(("save restore timer", error))
+    try:
+        if bpy.app.timers.is_registered(_dock_timer):
+            bpy.app.timers.unregister(_dock_timer)
+    except Exception as error:
+        failures.append(("dock timer", error))
+    if is_undocked():
+        try:
+            dock(restore=False)
+        except Exception as error:
+            failures.append(("floating window", error))
     for area_ptr in list(_instances):
         try:
             close_sidebar(context, area_ptr)
@@ -2016,14 +2595,14 @@ def close_all(context=None):
 
 def _free_gpu_resources():
 
-    from . import icons, thumbnails, widgets
+    from . import icons
 
     failures = []
     for label, callback in (
+        ("thumbnail timer", _stop_thumbnail_timer),
         ("thumbnails", thumbnails.free_all),
         ("icons", icons.free_icons),
-        ("widgets", widgets.free_resources),
-        ("draw", draw.free_resources),
+        ("shaders", draw.free_shaders),
     ):
         try:
             callback()

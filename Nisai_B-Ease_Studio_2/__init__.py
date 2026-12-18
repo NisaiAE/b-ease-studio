@@ -20,7 +20,7 @@ from . import properties
 bl_info = {
     "name": "B-Ease Studio 2",
     "author": "Nisai",
-    "version": (2, 0, 0),
+    "version": (2, 1, 0),
     "blender": (4, 2, 0),
     "location": "Graph Editor, Dope Sheet, Timeline > Sidebar > B-Ease",
     "description": "F-Curve Preset Manager.",

@@ -14,7 +14,9 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+from contextlib import contextmanager
 import math
+import traceback
 
 import blf
 import gpu
@@ -23,6 +25,8 @@ from gpu_extras.batch import batch_for_shader
 from ..core import bezier
 
 
+_drawing = False
+_shader_used = False
 _shader_cache = {}
 _batch_cache = {}
 _scissor_stack = []
@@ -125,6 +129,8 @@ def _create_tint_shader():
 
 def _shader(name):
 
+    global _shader_used
+    _shader_used = True
     shader = _shader_cache.get(name)
     if shader is not None:
         return shader
@@ -430,9 +436,50 @@ def scissor_pop():
     _scissor_stack.pop()
 
 
-def free_resources():
+def free_shaders():
 
-    while _scissor_stack:
-        scissor_pop()
-    _batch_cache.clear()
     _shader_cache.clear()
+
+
+@contextmanager
+def draw_scope():
+
+    global _drawing, _shader_used
+    if _drawing:
+        yield
+        return
+
+
+    try:
+        vulkan = gpu.platform.backend_type_get() == "VULKAN"
+    except (AttributeError, RuntimeError, SystemError):
+        vulkan = False
+    if _shader_cache and not vulkan:
+        free_shaders()
+
+    _drawing = True
+    keep_shaders = False
+    try:
+        try:
+            yield
+        except Exception as error:
+
+            traceback.clear_frames(error.__traceback__)
+            raise
+        finally:
+            if _shader_used and _shader_cache:
+                gpu.shader.unbind()
+            while _scissor_stack:
+                scissor_pop()
+        keep_shaders = vulkan
+    finally:
+        _drawing = False
+        _shader_used = False
+        _scissor_stack.clear()
+        _batch_cache.clear()
+        if keep_shaders:
+            for name in tuple(_shader_cache):
+                if name not in ("SDF", "TINT"):
+                    del _shader_cache[name]
+        else:
+            free_shaders()

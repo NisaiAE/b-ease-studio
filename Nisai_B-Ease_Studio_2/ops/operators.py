@@ -33,7 +33,7 @@ from ..fcurve.easing import (
     paste_fcurve_easing,
 )
 from ..properties import BEaseGlobals, save_data
-from ..ui import runtime
+from ..ui import floating, runtime
 
 
 _SAVE_REASONS = {
@@ -187,34 +187,27 @@ def _runtime_dirty_callback(context):
         except Exception as error:
 
 
-            _report_exception(context, "Save settings", error)
+            _report_exception(bpy.context, "Save settings", error)
             return False
 
     return dirty
 
 
 def _editor_context_override(context):
-    area = getattr(context, "area", None)
-    region = getattr(context, "region", None)
-    window = getattr(context, "window", None)
-    screen = getattr(context, "screen", None)
-    space_data = getattr(context, "space_data", None)
-    if (
-        area is None
-        or region is None
-        or window is None
-        or screen is None
-        or space_data is None
-        or runtime.host_from_area_space(area, space_data) is None
-    ):
+
+    try:
+        window = getattr(context, "window", None)
+        if (
+            window is None
+            or getattr(context, "region", None) is None
+            or not _has_supported_editor(context)
+            or context.screen != window.screen
+            or context.space_data != context.area.spaces.active
+        ):
+            return None
+        return floating.Location.capture(window, context.area)
+    except (AttributeError, ReferenceError, RuntimeError):
         return None
-    return {
-        "window": window,
-        "screen": screen,
-        "area": area,
-        "region": region,
-        "space_data": space_data,
-    }
 
 
 def _run_ui_operator(operator, context_override, *, undo=False, action="Action"):
@@ -251,13 +244,96 @@ def _apply_from_ui(context_override=None):
 
 
 def _runtime_actions(context=None):
-    context_override = (
-        None if context is None else _editor_context_override(context)
-    )
+    return _editor_actions(_editor_context_override(context))
+
+
+def _floating_actions(session):
+    return _editor_actions(session.source, session)
+
+
+def _editor_actions(source, session=None):
+    def run(callback):
+        if source is None:
+            return {"CANCELLED"}
+        if session is not None and (
+            not runtime.is_current_session(session) or session.child.resolve() is None
+        ):
+            return {"CANCELLED"}
+        target = source.resolve()
+        if target is not None and (
+            session is None or runtime.host_is_enabled(target["area"])
+        ):
+            with bpy.context.temp_override(**target):
+                context = bpy.context
+                if (
+                    source.matches(context.window, context.area, context.region)
+                    and context.space_data == context.area.spaces.active
+                ):
+                    return callback()
+        if session is not None:
+            runtime.show_message(session.child.area_ptr, "Original editor unavailable")
+        return {"CANCELLED"}
+
+    def copy():
+        run(_copy_from_ui)
+
     return {
-        "copy": lambda: _copy_from_ui(context_override),
-        "apply": lambda: _apply_from_ui(context_override),
+        "copy": copy,
+        "apply": lambda: run(_apply_from_ui),
     }
+
+
+class BEASE2_OT_undock(Operator):
+    bl_idname = "blenderease2.undock"
+    bl_label = "Undock B-Ease"
+    bl_description = "Move this B-Ease sidebar into a separate window"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            not bpy.app.background and not runtime.is_undocked()
+            and runtime.sidebar_is_enabled(context.area, context.space_data, context)
+        )
+
+    @_guard_ui_operator("Undock")
+    def execute(self, context):
+        return {"FINISHED"} if runtime.undock(context) else {"CANCELLED"}
+
+
+class BEASE2_OT_dock(Operator):
+    bl_idname = "blenderease2.dock"
+    bl_label = "Dock B-Ease"
+    bl_description = "Return B-Ease to the original editor sidebar"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return runtime.is_floating_context(context)
+
+    @_guard_ui_operator("Dock")
+    def execute(self, context):
+        return {"FINISHED"} if runtime.request_dock() else {"CANCELLED"}
+
+
+class BEASE2_OT_toggle_undocked(Operator):
+    bl_idname = "blenderease2.toggle_undocked"
+    bl_label = "Use Separate Window"
+    bl_description = (
+        "Switch B-Ease between the sidebar and a separate window. "
+        "When hidden, choose where B-Ease opens next"
+    )
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return not bpy.app.background and runtime.sidebar_is_enabled(
+            context.area, context.space_data, context
+        )
+
+    @_guard_ui_operator("Switch B-Ease window mode")
+    def execute(self, context):
+        return {"FINISHED"} if runtime.toggle_undocked(context) else {"CANCELLED"}
 
 
 class BEASE2_OT_open_editor(Operator):
@@ -265,7 +341,7 @@ class BEASE2_OT_open_editor(Operator):
 
     bl_idname = "blenderease2.open_editor"
     bl_label = "B-Ease"
-    bl_description = "Edit selected F-Curves with B-Ease"
+    bl_description = "Show or hide B-Ease in the sidebar or a separate window"
     bl_options = {"REGISTER"}
 
     def _valid_context(self, context):
@@ -640,13 +716,18 @@ class BEASE2_OT_route_event(Operator):
     def invoke(self, context, event):
         area = getattr(context, "area", None)
         region = getattr(context, "region", None)
-        if area is None or region is None or region.type != "UI":
-            self._apply_hover_cursor(context, None)
+        floating = getattr(area, "type", None) == "INFO"
+        if floating:
+            if not runtime.is_floating_context(context):
+                return {"PASS_THROUGH"}
+        elif region is not None and region.type == "WINDOW":
             return {"PASS_THROUGH"}
-        if not runtime.host_is_enabled(
-            area,
-            getattr(context, "space_data", None),
-            context,
+        elif (
+            area is None or region is None or region.type != "UI"
+            or runtime.is_undocked()
+            or not runtime.sidebar_is_enabled(
+                area, getattr(context, "space_data", None), context
+            )
         ):
             self._apply_hover_cursor(context, None)
             return {"PASS_THROUGH"}
@@ -656,7 +737,7 @@ class BEASE2_OT_route_event(Operator):
         )
         if instance is None or not instance.tab_visible:
             self._apply_hover_cursor(context, None)
-            return {"PASS_THROUGH"}
+            return {"FINISHED"} if floating else {"PASS_THROUGH"}
 
         self._area_ptr = area_ptr
         event_type = event.type
@@ -667,12 +748,19 @@ class BEASE2_OT_route_event(Operator):
             return {"PASS_THROUGH"}
 
 
+        if floating and (
+            event_type in {"B", "Q", "R"}
+            or (event_type in {"A", "C", "I"} and (event.ctrl or event.oskey))
+        ):
+            return {"FINISHED"}
+
+
         if event_type in {"DEL", "DELETE", "BACK_SPACE", "BACKSPACE", "X"}:
             if instance.popup_key(event_type):
                 return {"FINISHED"}
             if instance.text_focus is not None:
                 return {"PASS_THROUGH"}
-            if instance.delete_selected_anchor():
+            if instance.delete_selected_anchor() or floating:
                 return {"FINISHED"}
             return {"PASS_THROUGH"}
 
@@ -682,7 +770,7 @@ class BEASE2_OT_route_event(Operator):
                 return {"FINISHED"}
             if instance.text_focus is not None:
                 return {"PASS_THROUGH"}
-            if instance.canvas_key(event_type, x, y, alt=event.alt):
+            if instance.canvas_key(event_type, x, y, alt=event.alt) or floating:
                 return {"FINISHED"}
             return {"PASS_THROUGH"}
 
@@ -963,6 +1051,14 @@ class BEASE2_OT_route_event(Operator):
         )
         if instance is None:
             return self._finish(context, pass_through=True)
+        if runtime.is_undocked():
+            if not instance.is_floating:
+                return self._finish(context, pass_through=True)
+            if event.type == "WINDOW_DEACTIVATE" or not runtime.is_floating_context(context):
+                instance.cancel_active_drag(restore_handle=True)
+                instance.blur_text()
+                instance.popup_key("ESC")
+                return self._finish(context, pass_through=True)
         if instance.cancel_stale_curve_interaction():
             return self._finish(context)
         if self._mode == "drag":
@@ -974,6 +1070,9 @@ class BEASE2_OT_route_event(Operator):
 
 CLASSES = (
     BEASE2_OT_open_editor,
+    BEASE2_OT_toggle_undocked,
+    BEASE2_OT_undock,
+    BEASE2_OT_dock,
     BEASE2_OT_apply_easing,
     BEASE2_OT_copy_easing,
     BEASE2_OT_edit_text_ime,

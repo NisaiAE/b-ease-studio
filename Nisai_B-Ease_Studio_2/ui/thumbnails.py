@@ -36,6 +36,7 @@ _CURVE_SAMPLE_BUDGET = 129
 MAX_GENERATIONS_PER_DRAW = 4
 _draw_generation_budget = None
 _draw_generation_deferred = False
+generated_this_draw = False
 
 
 def _color_signature(colors):
@@ -189,6 +190,8 @@ def _render_texture(curve, colors):
 def begin_draw(generation_limit=MAX_GENERATIONS_PER_DRAW):
 
     global _draw_generation_budget, _draw_generation_deferred
+    global generated_this_draw
+    generated_this_draw = False
     _draw_generation_budget = max(0, int(generation_limit))
     _draw_generation_deferred = False
 
@@ -202,9 +205,10 @@ def end_draw():
     return deferred
 
 
-def get_thumbnail(curve, colors=None):
+def get_thumbnail(curve, colors=None, *, cached_only=False):
 
     global _draw_generation_budget, _draw_generation_deferred
+    global generated_this_draw
     signature = curve_model.canonical_signature(curve)
     if signature is None:
         raise ValueError("A valid curve is required for a thumbnail")
@@ -213,12 +217,17 @@ def get_thumbnail(curve, colors=None):
     cache_key = (signature, _color_signature(colors))
     texture = _thumbnail_cache.get(cache_key)
     if texture is None:
+        if cached_only:
+            return None
         if _draw_generation_budget is not None:
             if _draw_generation_budget <= 0:
                 _draw_generation_deferred = True
                 return None
             _draw_generation_budget -= 1
-        texture = _render_texture(curve, colors)
+        with draw.draw_scope():
+            texture = _render_texture(curve, colors)
+        if _draw_generation_budget is not None:
+            generated_this_draw = True
         _thumbnail_cache[cache_key] = texture
         while len(_thumbnail_cache) > max(1, int(_cache_limit)):
             _thumbnail_cache.popitem(last=False)
@@ -247,6 +256,8 @@ def free_all():
 
     global _active_color_signature
     global _draw_generation_budget, _draw_generation_deferred
+    global generated_this_draw
+    generated_this_draw = False
 
     invalidate_all()
     _active_color_signature = None
